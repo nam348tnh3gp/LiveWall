@@ -1,6 +1,9 @@
 package com.tgfn.livewall
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -67,6 +70,27 @@ class GlWall(private val target: Surface) {
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder())
         .asFloatBuffer().apply { put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0) }
 
+    // ---- animated image (GIF / animated WebP) ----
+    // The drawable drives its own timing through Drawable.Callback.scheduleDrawable, so frames are drawn
+    // exactly when the file says (no fixed polling) and entirely on the GL thread, never on the main thread.
+    private var anim: AnimatedImageDrawable? = null
+    private var animBmp: Bitmap? = null
+    private var animCanvas: Canvas? = null
+    private val animRun = Runnable { drawAnim() }
+    // Drawable only keeps a weak reference to its callback, so this field must stay alive.
+    private val animCb = object : Drawable.Callback {
+        override fun invalidateDrawable(who: Drawable) {
+            if (released) return
+            gh.removeCallbacks(animRun); gh.post(animRun)
+        }
+        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+            if (!released) gh.postAtTime(what, who, `when`)
+        }
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) {
+            gh.removeCallbacks(what, who)
+        }
+    }
+
     init {
         gh.post {
             try { initGl(); ok = true } catch (e: Throwable) { ok = false }
@@ -77,6 +101,7 @@ class GlWall(private val target: Surface) {
     fun useVideoSurface(cb: (Surface) -> Unit) {
         gh.post {
             if (!ok || released) return@post
+            dropAnim()
             // Keep the last frame on screen while a player is re-created (hide/show), but start clean
             // when coming from an image.
             if (content != VIDEO) { hasFrame = false; vw = 0f; vh = 0f }
@@ -98,6 +123,7 @@ class GlWall(private val target: Surface) {
         gh.post {
             try {
                 if (ok && !released) {
+                    dropAnim()
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, imgTex)
                     if (bmp.width == imgW && bmp.height == imgH) GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bmp)
                     else GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
@@ -115,8 +141,40 @@ class GlWall(private val target: Surface) {
     fun clear() {
         gh.post {
             if (released) return@post
+            dropAnim()
             content = NONE; hasFrame = false
             drawFrame()
+        }
+    }
+
+    /** Show an animated image. The drawable is owned by this renderer from now on. Call [setAnimating] to run it. */
+    fun setAnimation(d: AnimatedImageDrawable, orig: Float) {
+        gh.post {
+            if (!ok || released) { runCatching { d.stop() }; return@post }
+            dropAnim()
+            try {
+                val bw = maxOf(1, d.intrinsicWidth); val bh = maxOf(1, d.intrinsicHeight)
+                val b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, imgTex)
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)   // allocate once, then only texSubImage
+                imgW = bw; imgH = bh; imgOrig = orig; content = IMAGE
+                animBmp = b; animCanvas = Canvas(b)
+                d.setBounds(0, 0, bw, bh)
+                d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                d.callback = animCb
+                anim = d
+            } catch (e: Throwable) {
+                runCatching { d.stop() }
+            }
+        }
+    }
+
+    /** Start / pause the animation (pause while the wallpaper is hidden so nothing runs in the background). */
+    fun setAnimating(on: Boolean) {
+        gh.post {
+            val d = anim ?: return@post
+            if (released) return@post
+            if (on) { d.start(); drawAnim() } else d.stop()
         }
     }
 
@@ -249,7 +307,35 @@ class GlWall(private val target: Surface) {
         GLES20.glDisableVertexAttribArray(p.aPos)
     }
 
+    /** Draws the current animation frame into the bitmap, uploads it and presents. GL thread only. */
+    private fun drawAnim() {
+        val d = anim ?: return
+        val b = animBmp ?: return
+        val c = animCanvas ?: return
+        if (!ok || released) return
+        try {
+            b.eraseColor(0)
+            d.draw(c)   // also schedules the next frame through animCb.scheduleDrawable
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, imgTex)
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, b)
+        } catch (e: Throwable) { return }
+        content = IMAGE
+        drawFrame()
+    }
+
+    private fun dropAnim() {
+        val d = anim ?: return
+        anim = null
+        runCatching { d.stop(); d.callback = null }
+        gh.removeCallbacksAndMessages(d)
+        gh.removeCallbacks(animRun)
+        animCanvas = null
+        animBmp?.let { runCatching { it.recycle() } }
+        animBmp = null
+    }
+
     private fun teardown() {
+        dropAnim()
         ok = false
         runCatching { videoSurface?.release() }
         runCatching { st?.setOnFrameAvailableListener(null) }

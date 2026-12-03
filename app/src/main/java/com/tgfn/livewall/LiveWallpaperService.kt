@@ -2,7 +2,6 @@ package com.tgfn.livewall
 
 import android.content.SharedPreferences
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -42,9 +41,6 @@ class LiveWallpaperService : WallpaperService() {
         private var prepared = false
         private var retries = 0
         private var savedPos = 0          // resume position (ms) so the video does not restart from 0 after hide/show
-        private var img: AnimatedImageDrawable? = null   // only animated images are kept; stills live in the GL texture
-        private var animBmps = arrayOfNulls<Bitmap>(2)
-        private var animIdx = 0
         private var origScale = 1f          // ORIGINAL mode scale (decode sample size)
         private var visible = false
         private var dirty = false           // source changed while hidden: reload when shown
@@ -68,10 +64,10 @@ class LiveWallpaperService : WallpaperService() {
                 tickPosted = false
                 val moving = stepParallax()
                 draw()
-                val animated = img != null
-                if (visible && (animated || moving)) {
+                // GIF / animated WebP frames are driven by GlWall itself; this loop is only for parallax.
+                if (visible && moving) {
                     tickPosted = true
-                    handler.postDelayed(this, if (animated) 33L else 16L)
+                    handler.postDelayed(this, 16L)
                 }
             }
         }
@@ -161,7 +157,7 @@ class LiveWallpaperService : WallpaperService() {
             sm.unregisterListener(this)
             if (visible) {
                 startVideo()
-                img?.start()
+                gl?.setAnimating(true)
                 kick()
                 if (parallax) {
                     sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
@@ -172,7 +168,7 @@ class LiveWallpaperService : WallpaperService() {
                 // Free the hardware decoder right away: phones allow very few at once, and the home
                 // and lock screen engines would otherwise starve each other (one stays black).
                 stopPlayer()
-                img?.stop()
+                gl?.setAnimating(false)
             }
         }
 
@@ -180,9 +176,6 @@ class LiveWallpaperService : WallpaperService() {
         private fun releaseContent() {
             stopPlayer()
             videoFile = null
-            img?.let { it.stop(); it.callback = null }
-            img = null
-            animBmps = arrayOfNulls(2)
         }
 
         private fun stopPlayer() {
@@ -303,24 +296,11 @@ class LiveWallpaperService : WallpaperService() {
                 if (sample > 1) dec.setTargetSampleSize(sample)
             }
             var d = decode(4096)
-            // Animated images keep one bitmap per frame, so cap them lower (rare: re-decode once).
+            // Animated images are redrawn into one bitmap per frame, so cap them lower (rare: re-decode once).
             if (d is AnimatedImageDrawable && max(d.intrinsicWidth, d.intrinsicHeight) > 2048) d = decode(2048)
             origScale = sample.toFloat()
             when (d) {
-                is AnimatedImageDrawable -> {
-                    d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                    d.callback = object : Drawable.Callback {
-                        override fun invalidateDrawable(who: Drawable) {}
-                        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {}
-                        override fun unscheduleDrawable(who: Drawable, what: Runnable) {}
-                    }
-                    val bw = max(1, d.intrinsicWidth); val bh = max(1, d.intrinsicHeight)
-                    animBmps = arrayOf(
-                        Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888),
-                        Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-                    )
-                    img = d
-                }
+                is AnimatedImageDrawable -> g.setAnimation(d, origScale)   // GlWall runs it (started in applyVisibility)
                 is BitmapDrawable -> {
                     var b = d.bitmap
                     if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
@@ -328,17 +308,6 @@ class LiveWallpaperService : WallpaperService() {
                 }
                 else -> error("unsupported image")
             }
-        }
-
-        /** Renders the current animation frame into a spare bitmap and hands it to GL. */
-        private fun pushAnimatedFrame(d: AnimatedImageDrawable) {
-            val b = animBmps[animIdx] ?: return
-            animIdx = animIdx xor 1
-            b.eraseColor(0)
-            val c = Canvas(b)
-            d.setBounds(0, 0, b.width, b.height)
-            d.draw(c)
-            gl?.setImage(b, origScale, recycle = false)
         }
 
         /** Smooths the parallax offset; returns true while it is still moving. */
@@ -350,7 +319,6 @@ class LiveWallpaperService : WallpaperService() {
 
         private fun draw() {
             val g = gl ?: return
-            img?.let { pushAnimatedFrame(it) }
             g.render(mode, parallax, crisp, tx, ty)
         }
 
